@@ -35,6 +35,7 @@ Common configurations are managed in [dotfiles-common](https://github.com/qlawma
 
 - **common/tmux**: Cross-platform tmux configuration with automatic clipboard detection
 - **common/claude**: Claude Code settings (agents, commands, skills, tools) for consistent development experience across platforms
+- **common/codex**: Codex CLI configuration and settings apply/backup shared with Linux and WSL
 
 ### Platform-Specific Modules
 
