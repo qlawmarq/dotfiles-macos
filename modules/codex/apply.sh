@@ -1,188 +1,87 @@
 #!/bin/bash
 
-# ====================
-# Codex CLI initialization script
-# ====================
-
-# Directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOTFILES_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-
-# Load utils
-if [ -f "$DOTFILES_DIR/lib/utils.sh" ]; then
-    source "$DOTFILES_DIR/lib/utils.sh"
-else
-    echo "Error: utils.sh not found at $DOTFILES_DIR/lib/utils.sh"
-    exit 1
-fi
+. "$DOTFILES_DIR/lib/utils.sh" || exit 1
+. "$SCRIPT_DIR/lib.sh" || exit 1
 
 check_macos
 
-# Print header
-print_info "Codex CLI Setup"
-echo "================"
-
-# Check for required dependencies
-print_info "Checking dependencies..."
-
-# Check if Node.js is installed
-if ! command_exists "node"; then
-    print_error "Node.js is not installed. Please run the mise module first. You can install it via the 'mise' module."
+if ! command_exists codex || ! codex --version; then
+    print_error 'Codex CLI is unavailable. Select the codex cask in the Homebrew module.'
     exit 1
 fi
 
-# Check if npm is available
-if ! command_exists "npm"; then
-    print_error "npm is not available. Please ensure Node.js is properly installed. You can install it via the 'mise' module."
+if ! command_exists jq; then
+    print_error 'jq is required. Select it in the Homebrew module.'
     exit 1
 fi
 
-NODE_VERSION=$(node --version)
-print_info "Node.js version: $NODE_VERSION"
+umask 077
+mkdir -p "$(dirname "$LIVE_SETTINGS")" || exit 1
+WORK=$(mktemp -d "$(dirname "$LIVE_SETTINGS")/.dotfiles-stage.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT
+mkdir "$WORK/repo" "$WORK/user" || exit 1
+cp "$REPO_SETTINGS" "$WORK/repo/config.toml" || exit 1
 
-# Install Codex CLI globally
-print_info "Installing Codex CLI..."
-
-npm install -g @openai/codex@latest
-print_success "Codex CLI installed successfully"
-
-# Create Codex configuration directory
-print_info "Setting up Codex configuration..."
-CODEX_CONFIG_DIR="$HOME/.codex"
-mkdir -p "$CODEX_CONFIG_DIR"
-
-# Check if configuration template exists
-CONFIG_TEMPLATE="$SCRIPT_DIR/config.toml"
-if [ ! -f "$CONFIG_TEMPLATE" ]; then
-    print_error "Codex configuration template not found at $CONFIG_TEMPLATE"
+if [ -L "$LIVE_SETTINGS" ]; then
+    print_error "Resolve the configuration symlink before applying: $LIVE_SETTINGS"
     exit 1
 fi
 
-# Process configuration file
-print_info "Installing Codex configuration..."
+if [ -f "$LIVE_SETTINGS" ]; then
+    cp "$LIVE_SETTINGS" "$WORK/original" || exit 1
+    cp "$WORK/original" "$WORK/user/config.toml" || exit 1
+else
+    cp "$REPO_SETTINGS" "$WORK/user/config.toml" || exit 1
+fi
 
-# Get current Node.js version from mise for MCP server paths
-if command_exists "mise"; then
-    MISE_NODE_VERSION=$(mise current node | awk '{print $1}')
-    if [ -n "$MISE_NODE_VERSION" ]; then
-        NODE_VERSION="$MISE_NODE_VERSION"
+if ! REPO=$(codex_read_config "$WORK/repo") || ! LIVE=$(codex_read_config "$WORK/user"); then
+    print_error 'Could not read Codex configuration.'
+    exit 1
+fi
+
+# Match Claude Code's settings merge. Own permissions and preserve local
+# preferences. Retire only the Azure provider and profile managed here.
+EDITS=$(jq -cn --argjson repo "$REPO" --argjson live "$LIVE" '
+    $repo
+    | if $live | has("file_opener") then del(.file_opener) else . end
+    | if $live | has("notify") then del(.notify) else . end
+    | . + {model:null, model_reasoning_effort:null, default_permissions:null}
+    | if $live.model_provider == "azure" then .model_provider = null else . end
+    | if $live.profile == "azure-openai" then .profile = null else . end
+    | if $live.profiles["azure-openai"] != null then .["profiles.azure-openai"] = null else . end
+    | if $live.model_providers.azure != null then .["model_providers.azure"] = null else . end
+    | with_entries(select(.value != $live[.key] or (.key | contains("."))))
+') || exit 1
+
+if [ "$EDITS" != '{}' ] && ! codex_write_config "$WORK/user" "$EDITS"; then
+    print_error 'Could not update Codex configuration.'
+    exit 1
+fi
+
+if [ -f "$WORK/original" ]; then
+    if ! cmp -s "$LIVE_SETTINGS" "$WORK/original"; then
+        print_error 'Codex configuration changed during application. Run again.'
+        exit 1
     fi
-fi
-
-# Try to get existing values from current config file if it exists
-EXISTING_CONFIG="$CODEX_CONFIG_DIR/config.toml"
-CURRENT_API_KEY=""
-CURRENT_BASE_URL=""
-
-if [ -f "$EXISTING_CONFIG" ]; then
-    # Extract existing Azure API key from environment or existing config
-    CURRENT_API_KEY="${AZURE_OPENAI_API_KEY:-}"
-    
-    # Extract existing base URL
-    CURRENT_BASE_URL=$(grep -o 'base_url = "https://[^"]*"' "$EXISTING_CONFIG" 2>/dev/null | cut -d'"' -f2)
-    
-    # If base_url contains placeholder, clear it for user input
-    if [[ "$CURRENT_BASE_URL" == *"YOUR_PROJECT_NAME"* ]]; then
-        CURRENT_BASE_URL=""
+    if cmp -s "$WORK/original" "$WORK/user/config.toml"; then
+        print_info 'Codex configuration is already current.'
+        exit 0
     fi
+    BACKUP_DIR="$(dirname "$LIVE_SETTINGS")/.dotfiles-backups"
+    mkdir -p "$BACKUP_DIR" || exit 1
+    BACKUP=$(mktemp "$BACKUP_DIR/config-$(date +%Y%m%d-%H%M%S).XXXXXX") || exit 1
+    cp "$WORK/original" "$BACKUP" || exit 1
+    print_info "Previous configuration saved to $BACKUP"
+elif [ -e "$LIVE_SETTINGS" ] || [ -L "$LIVE_SETTINGS" ]; then
+    print_error 'Codex configuration appeared during application. Run again.'
+    exit 1
 fi
 
-# Get Azure OpenAI API Key
-if [ -z "$CURRENT_API_KEY" ]; then
-    CURRENT_API_KEY="${AZURE_OPENAI_API_KEY:-}"
+if ! mv "$WORK/user/config.toml" "$LIVE_SETTINGS"; then
+    print_error 'Could not install Codex configuration.'
+    exit 1
 fi
 
-if [ -n "$CURRENT_API_KEY" ]; then
-    echo "Azure OpenAI API Key found in environment."
-    AZURE_API_KEY="$CURRENT_API_KEY"
-else
-    print_info "Azure OpenAI configuration needed"
-    AZURE_API_KEY=$(get_user_input "Enter your Azure OpenAI API Key (or press Enter to skip)" "" optional)
-fi
-
-# Get Azure base URL (project name)
-if [ -n "$CURRENT_BASE_URL" ]; then
-    PROJECT_NAME=$(echo "$CURRENT_BASE_URL" | sed 's|https://\([^.]*\)\.openai\.azure\.com.*|\1|')
-else
-    PROJECT_NAME=""
-fi
-
-if [ -n "$AZURE_API_KEY" ]; then
-    AZURE_PROJECT_NAME=$(get_user_input "Enter your Azure OpenAI project name" "$PROJECT_NAME")
-else
-    AZURE_PROJECT_NAME="$PROJECT_NAME"
-fi
-
-# Construct the full base URL
-AZURE_BASE_URL="https://${AZURE_PROJECT_NAME}.openai.azure.com/openai"
-
-# Create configuration file with current environment
-TMP_CONFIG=$(mktemp)
-echo "Creating configuration with Node.js version: $NODE_VERSION"
-if [ -n "$AZURE_API_KEY" ]; then
-    echo "Configuring Azure OpenAI with project: $AZURE_PROJECT_NAME"
-fi
-
-# Replace placeholder values in the template
-sed -e "s|\$NODE_VERSION|$NODE_VERSION|g" \
-    -e "s|\$HOME|$HOME|g" \
-    -e "s|YOUR_PROJECT_NAME|$AZURE_PROJECT_NAME|g" \
-    "$CONFIG_TEMPLATE" > "$TMP_CONFIG"
-
-# Copy processed configuration to Codex directory
-cp "$TMP_CONFIG" "$CODEX_CONFIG_DIR/config.toml"
-rm -f "$TMP_CONFIG"
-
-# Save API key to .env_secrets file for automatic loading
-if [ -n "$AZURE_API_KEY" ]; then
-    ENV_SECRETS_FILE="$HOME/.env_secrets"
-    
-    # Create or update .env_secrets file
-    if [ -f "$ENV_SECRETS_FILE" ]; then
-        # Remove existing AZURE_OPENAI_API_KEY line if it exists.
-        # The temp file is created with the umask default and `mv` keeps the
-        # source mode, so restore 0600 explicitly - otherwise a re-run leaves
-        # the key world-readable.
-        grep -v "^export AZURE_OPENAI_API_KEY=" "$ENV_SECRETS_FILE" > "${ENV_SECRETS_FILE}.tmp" 2>/dev/null || true
-        chmod 600 "${ENV_SECRETS_FILE}.tmp"
-        mv "${ENV_SECRETS_FILE}.tmp" "$ENV_SECRETS_FILE"
-    else
-        # Create new file with proper permissions (readable only by user)
-        touch "$ENV_SECRETS_FILE"
-        chmod 600 "$ENV_SECRETS_FILE"
-        
-        # Add header comment
-        cat > "$ENV_SECRETS_FILE" << 'EOF'
-#!/bin/bash
-# Environment Secrets File
-# This file contains sensitive environment variables and is excluded from git
-# Generated and managed by dotfiles modules
-
-EOF
-    fi
-    
-    # Add the Azure API key
-    echo "export AZURE_OPENAI_API_KEY=\"$AZURE_API_KEY\"" >> "$ENV_SECRETS_FILE"
-    chmod 600 "$ENV_SECRETS_FILE"
-    
-    print_success "Azure API key saved to ~/.env_secrets (automatically loaded in new shell sessions)"
-fi
-
-print_success "Codex configuration installed at ~/.codex/config.toml"
-
-# Show next steps
-print_info "Next Steps:"
-if [ -n "$AZURE_API_KEY" ] && [ -n "$AZURE_PROJECT_NAME" ]; then
-    echo "✓ Azure OpenAI configured with project: $AZURE_PROJECT_NAME"
-    echo "✓ API key saved to ~/.env_secrets (auto-loaded in new shells)"
-    echo "1. Start a new shell session or run: source ~/.env_secrets"
-    echo "2. Test the configuration: codex --help"
-    echo "3. Or run 'codex' to start using the CLI"
-else
-    echo "1. Run the script again to configure Azure OpenAI"
-    echo "2. Or run 'codex' and sign in with your ChatGPT account"
-    echo "3. Or manually edit ~/.codex/config.toml to add your Azure settings"
-    echo "4. Or manually add: export AZURE_OPENAI_API_KEY='your-key' to ~/.env_secrets"
-fi
-
-print_success "Codex CLI setup completed!"
+print_success "Codex configuration applied to $LIVE_SETTINGS"

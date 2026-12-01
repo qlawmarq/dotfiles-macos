@@ -1,102 +1,56 @@
 #!/bin/bash
 
-# ====================
-# Codex CLI backup script
-# ====================
-
-# Directory where this script is located
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DOTFILES_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
-
-# Load utils
-if [ -f "$DOTFILES_DIR/lib/utils.sh" ]; then
-    source "$DOTFILES_DIR/lib/utils.sh"
-else
-    echo "Error: utils.sh not found at $DOTFILES_DIR/lib/utils.sh"
-    exit 1
-fi
+. "$DOTFILES_DIR/lib/utils.sh" || exit 1
+. "$SCRIPT_DIR/lib.sh" || exit 1
 
 check_macos
 
-# Print header
-print_info "Backing up Codex CLI configuration..."
-echo "====================================="
-
-# Check if Codex is installed
-if ! command_exists "codex"; then
-    print_warning "Codex CLI is not installed. Nothing to backup."
+if [ ! -f "$LIVE_SETTINGS" ]; then
+    print_warning "Configuration not found at $LIVE_SETTINGS"
     exit 0
 fi
-
-# Codex configuration directory
-CODEX_CONFIG_DIR="$HOME/.codex"
-CODEX_CONFIG_FILE="$CODEX_CONFIG_DIR/config.toml"
-
-# Check if configuration file exists
-if [ ! -f "$CODEX_CONFIG_FILE" ]; then
-    print_warning "Codex configuration file not found at $CODEX_CONFIG_FILE"
-    exit 0
-fi
-
-print_info "Found existing Codex configuration"
-
-# Get current Node.js version from mise
-NODE_VERSION=""
-if command_exists "mise"; then
-    NODE_VERSION=$(mise current node | awk '{print $1}')
-fi
-
-# If mise is not available or doesn't have node, try to get from node directly
-if [ -z "$NODE_VERSION" ] && command_exists "node"; then
-    NODE_VERSION=$(node --version | sed 's/^v//')
-fi
-
-if [ -z "$NODE_VERSION" ]; then
-    print_warning "Could not determine Node.js version for placeholder replacement"
-    NODE_VERSION="latest"
-fi
-
-print_info "Using Node.js version: $NODE_VERSION"
-
-# Create temporary file for processing
-TMP_CONFIG=$(mktemp)
-
-# Process the configuration file to replace specific values with placeholders
-cat "$CODEX_CONFIG_FILE" | \
-sed -E "s|node/[0-9]+\.[0-9]+\.[0-9]+|node/\$NODE_VERSION|g; \
-        s|${HOME}|\$HOME|g; \
-        s|base_url = \"https://[^.]+\.openai\.azure\.com|base_url = \"https://YOUR_PROJECT_NAME.openai.azure.com|g" \
-> "$TMP_CONFIG"
-
-# Check if the processed file has content
-if [ -s "$TMP_CONFIG" ]; then
-    # Copy processed configuration to module directory
-    cp "$TMP_CONFIG" "$SCRIPT_DIR/config.toml"
-    print_success "Codex configuration backed up to config.toml"
-    
-    # Show what was backed up
-    print_info "Configuration contains:"
-    if grep -q "model_provider.*azure" "$TMP_CONFIG"; then
-        echo "  ✓ Azure OpenAI provider configuration"
-    fi
-    if grep -q "\[mcp_servers\]" "$TMP_CONFIG"; then
-        echo "  ✓ MCP servers configuration"
-    fi
-    if grep -q "model.*=" "$TMP_CONFIG"; then
-        MODEL=$(grep "model.*=" "$TMP_CONFIG" | head -1 | cut -d'=' -f2 | tr -d ' "')
-        echo "  ✓ Default model: $MODEL"
-    fi
-else
-    print_error "Failed to process configuration file"
-    rm -f "$TMP_CONFIG"
+if ! command_exists codex || ! command_exists jq; then
+    print_error 'Codex CLI and jq are required. Select them in the Homebrew module.'
     exit 1
 fi
+if ! confirm 'Back up Codex permission settings into the repository?'; then
+    print_info 'Skipped'
+    exit 0
+fi
 
-# Clean up
-rm -f "$TMP_CONFIG"
+umask 077
+WORK=$(mktemp -d "$SCRIPT_DIR/.dotfiles-stage.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT
+mkdir "$WORK/repo" "$WORK/user" || exit 1
+cp "$LIVE_SETTINGS" "$WORK/user/config.toml" || exit 1
+cp "$REPO_SETTINGS" "$WORK/original" || exit 1
+cp "$WORK/original" "$WORK/repo/config.toml" || exit 1
 
-# Additional backup information
-print_info "Backup completed. The configuration template is ready for deployment."
-echo "To apply this configuration on another system, run: bash apply.sh"
+# Export only the allowlisted permission values. Local paths and credentials
+# do not enter the repository.
+if ! LIVE=$(codex_read_config "$WORK/user"); then
+    print_error 'Could not read Codex configuration.'
+    exit 1
+fi
+EDITS=$(jq -c '
+    {
+        approval_policy: (.approval_policy | select(. == "on-request" or . == "never") // null),
+        approvals_reviewer: (.approvals_reviewer | select(. == "user" or . == "auto_review") // null),
+        sandbox_mode: (.sandbox_mode | select(. == "read-only" or . == "workspace-write") // null),
+        "sandbox_workspace_write.network_access": .sandbox_workspace_write.network_access
+    }
+    | with_entries(select(.value != null and (.key != "sandbox_workspace_write.network_access" or (.value | type) == "boolean")))
+' <<<"$LIVE") || exit 1
 
-print_success "Codex CLI configuration backup completed!"
+if [ "$EDITS" != '{}' ] && ! codex_write_config "$WORK/repo" "$EDITS"; then
+    print_error 'Could not back up Codex configuration.'
+    exit 1
+fi
+if ! cmp -s "$WORK/original" "$REPO_SETTINGS"; then
+    print_error 'Repository configuration changed during backup. Run again.'
+    exit 1
+fi
+chmod 644 "$WORK/repo/config.toml" && mv "$WORK/repo/config.toml" "$REPO_SETTINGS" || exit 1
+print_success "Backed up Codex permissions to $REPO_SETTINGS"
